@@ -1,0 +1,437 @@
+//! Links, language and proofing set on part of a node's text (#2214). The outline keeps plain
+//! text, so these are read off the shapes' runs before a regeneration, follow their node through
+//! the outline edit and are put back on the new shapes.
+
+use std::collections::{HashMap, VecDeque};
+
+use deckcraft_model::text::{Hyperlink, Paragraph, Run, RunKind, RunProps};
+
+use super::paint::layout_items;
+use super::{Diagram, DiagramNode, Shape, Xfrm};
+
+/// A paragraph as it was typed: each run's text and marks.
+type Runs = Vec<(String, RunProps)>;
+
+/// The marked text of one node: its name and, in a name-and-title chart, its job title.
+#[derive(Clone, Default)]
+pub(super) struct NodeMarks {
+    text: Runs,
+    title: Runs,
+}
+
+/// A paragraph that shows a node's text: (shape, paragraph, node, is the job title).
+type Slot = (usize, usize, usize, bool);
+
+/// The run properties that live on a node's text and not in the outline or the graphic's style.
+fn run_marks(p: &RunProps) -> RunProps {
+    RunProps {
+        link: p.link.clone(),
+        hover: p.hover.clone(),
+        lang: p.lang.clone(),
+        alt_lang: p.alt_lang.clone(),
+        no_proof: p.no_proof,
+        ..RunProps::default()
+    }
+}
+
+fn paragraph(shapes: &[Shape], shape: usize, para: usize) -> Option<&Paragraph> {
+    shapes.get(shape)?.text.as_ref()?.paragraphs.get(para)
+}
+
+/// The paragraphs of `shapes` showing the nodes of `d`.
+fn slots(d: &Diagram, shapes: &[Shape]) -> Vec<Slot> {
+    if d.imported {
+        return slots_by_text(d, shapes);
+    }
+    let map = layout_items(d, Xfrm::new(0.0, 0.0, 100.0, 100.0));
+    let mut out = vec![];
+    // The node of the one-node shape just before, whose job title box may follow.
+    let mut last = None;
+    for (s, (sh, (_, idx))) in shapes.iter().zip(&map).enumerate() {
+        let previous = std::mem::replace(&mut last, if let [i] = idx.as_slice() { Some(*i) } else { None });
+        let Some(body) = &sh.text else { continue };
+        if idx.is_empty() {
+            if d.kind == "nameTitleOrgChart"
+                && let Some(n) = previous
+            {
+                out.push((s, 0, n, true));
+            }
+        } else if body.paragraphs.len() == idx.len() {
+            out.extend(idx.iter().enumerate().map(|(p, n)| (s, p, *n, false)));
+        }
+    }
+    out
+}
+
+/// An imported drawing doesn't follow our layout: pair paragraphs with nodes by their text, in
+/// order, and only where as many paragraphs as nodes have it.
+fn slots_by_text(d: &Diagram, shapes: &[Shape]) -> Vec<Slot> {
+    let mut shown: HashMap<String, Vec<(usize, usize)>> = HashMap::new();
+    for (s, sh) in shapes.iter().enumerate() {
+        for (p, para) in sh.text.iter().flat_map(|b| &b.paragraphs).enumerate() {
+            shown.entry(para.text()).or_default().push((s, p));
+        }
+    }
+    let mut wanted: HashMap<&str, Vec<(usize, bool)>> = HashMap::new();
+    for (i, n) in d.nodes.iter().enumerate() {
+        for (text, title) in [(&n.text, false), (&n.title, true)] {
+            if !text.is_empty() {
+                wanted.entry(text).or_default().push((i, title));
+            }
+        }
+    }
+    let mut out = vec![];
+    for (text, nodes) in wanted {
+        if let Some(at) = shown.get(text).filter(|at| at.len() == nodes.len()) {
+            out.extend(at.iter().zip(nodes).map(|(&(s, p), (i, title))| (s, p, i, title)));
+        }
+    }
+    out
+}
+
+/// The marks on the text of each node of `d`, as `shapes` show it.
+pub(super) fn capture(d: &Diagram, shapes: &[Shape]) -> Vec<NodeMarks> {
+    let mut out = vec![NodeMarks::default(); d.nodes.len()];
+    for (s, p, n, title) in slots(d, shapes) {
+        let (Some(para), Some(node)) = (paragraph(shapes, s, p), out.get_mut(n)) else { continue };
+        if para.runs.iter().any(|r| r.kind != RunKind::Text) {
+            continue;
+        }
+        let into = if title { &mut node.title } else { &mut node.text };
+        if into.is_empty() && para.runs.iter().any(|r| run_marks(&r.props) != RunProps::default()) {
+            *into = para.runs.iter().map(|r| (r.text.clone(), run_marks(&r.props))).collect();
+        }
+    }
+    out
+}
+
+/// Marks for a replaced outline: nodes keeping their text keep theirs, equal texts in order (or,
+/// when their number changed, those still in their place first); the rest pair up in order when as
+/// many are left on both sides (renamed nodes).
+pub(super) fn realign(old: &[DiagramNode], new: &[DiagramNode], mut marks: Vec<NodeMarks>) -> Vec<NodeMarks> {
+    marks.resize_with(old.len(), NodeMarks::default);
+    let count = |nodes: &[DiagramNode], text: &str| nodes.iter().filter(|n| n.text == text).count();
+    // As many equal texts as before means they only moved, so they stay in order.
+    let in_place: Vec<Option<usize>> = new
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (old.get(i).is_some_and(|o| o.text == n.text) && count(old, &n.text) != count(new, &n.text)).then_some(i))
+        .collect();
+    let mut by_text: HashMap<&str, VecDeque<usize>> = HashMap::new();
+    for (i, n) in old.iter().enumerate() {
+        if in_place.get(i) != Some(&Some(i)) {
+            by_text.entry(&n.text).or_default().push_back(i);
+        }
+    }
+    let from: Vec<Option<usize>> =
+        new.iter().zip(in_place).map(|(n, at)| at.or_else(|| by_text.get_mut(n.text.as_str()).and_then(VecDeque::pop_front))).collect();
+    let mut left: Vec<usize> = by_text.into_values().flatten().collect();
+    left.sort_unstable();
+    let renamed = left.len() == from.iter().filter(|f| f.is_none()).count();
+    let mut left = left.into_iter().filter(|_| renamed);
+    from.into_iter().map(|f| f.or_else(|| left.next()).and_then(|i| marks.get_mut(i)).map(std::mem::take).unwrap_or_default()).collect()
+}
+
+/// Whether text may be cut before character `i` without splitting a word (scripts written without
+/// spaces may be cut anywhere).
+fn word_edge(s: &[char], i: usize) -> bool {
+    // Thai, Lao, Myanmar and Khmer are written without spaces too.
+    let unspaced = |c: char| c >= '\u{2E80}' || matches!(c, '\u{0E00}'..='\u{0EFF}' | '\u{1000}'..='\u{109F}' | '\u{1780}'..='\u{17FF}');
+    let inside = |c: char| c.is_alphanumeric() && !unspaced(c);
+    match (i.checked_sub(1).and_then(|k| s.get(k)), s.get(i)) {
+        (Some(a), Some(b)) => !inside(*a) || !inside(*b),
+        _ => true,
+    }
+}
+
+/// The letters and digits of `s`, without their case: what a correction is judged on.
+fn letters(s: &[char]) -> Vec<char> {
+    s.iter().filter(|c| c.is_alphanumeric()).flat_map(|c| c.to_lowercase()).collect()
+}
+
+/// The part of `new` that a correction of `old` covers: the run of words that has the most of
+/// `old`'s letters, in order, for its length. Words added beside them add length and no letters.
+fn corrected_words(old: &[char], new: &[char]) -> (usize, usize) {
+    let all = (0, new.len());
+    let old = letters(old);
+    // Long texts are not searched: the cost grows with the square of their length.
+    if old.is_empty() || old.len().saturating_mul(new.len()) > 10_000 {
+        return all;
+    }
+    let space = |i: usize| new.get(i).is_none_or(|c| c.is_whitespace());
+    let starts: Vec<usize> = (0..new.len()).filter(|&i| !space(i) && (i == 0 || space(i - 1))).collect();
+    let ends: Vec<usize> = (1..=new.len()).filter(|&i| space(i) && !space(i - 1)).collect();
+    let mut best = (0, all);
+    for (w, &from) in starts.iter().enumerate() {
+        // common[k]: the longest common subsequence of old[..k] and the words from `from` on.
+        let mut common = vec![0; old.len() + 1];
+        let (mut at, mut length) = (from, 0);
+        for (e, &to) in ends.iter().enumerate().skip(w) {
+            for c in letters(new.get(at..to).unwrap_or_default()) {
+                let mut diagonal = 0;
+                let mut left = 0;
+                for (k, cell) in old.iter().zip(common.iter_mut().skip(1)) {
+                    let up = *cell;
+                    *cell = if *k == c { diagonal + 1 } else { up.max(left) };
+                    (diagonal, left) = (up, *cell);
+                }
+                length += 1;
+            }
+            at = to;
+            // A letter of `old` found is worth up to three letters that are not in it.
+            let score = 4 * common.last().copied().unwrap_or(0_usize);
+            if score > length + best.0 {
+                let first = if w == 0 { 0 } else { from };
+                let last = if e + 1 == ends.len() { new.len() } else { to };
+                best = (score - length, (first, last));
+            }
+            if length > 4 * old.len() {
+                break;
+            }
+        }
+    }
+    best.1
+}
+
+/// The marks of each character of `text`: the unchanged words at its start and end keep theirs.
+/// Typed text takes the language of a neighbouring word, and a link or hover action only when
+/// typed inside one. A corrected word keeps its action, but words added beside it do not.
+fn char_marks(runs: &Runs, text: &[char]) -> Vec<RunProps> {
+    let old: Vec<char> = runs.iter().flat_map(|(t, _)| t.chars()).collect();
+    let marks: Vec<&RunProps> = runs.iter().flat_map(|(t, m)| t.chars().map(move |_| m)).collect();
+    let (m, n) = (old.len(), text.len());
+    let same_start = old.iter().zip(text).take_while(|(a, b)| a == b).count();
+    let mut head = same_start;
+    while head > 0 && !(word_edge(&old, head) && word_edge(text, head)) {
+        head -= 1;
+    }
+    let same_end = old.iter().rev().zip(text.iter().rev()).take_while(|(a, b)| a == b).count();
+    let mut tail = same_end.min(m.min(n) - head);
+    while tail > 0 && !(word_edge(&old, m - tail) && word_edge(text, n - tail)) {
+        tail -= 1;
+    }
+    let before = head.checked_sub(1).and_then(|k| marks.get(k)).copied();
+    let after = marks.get(m - tail).copied();
+    // The language comes from the nearest letter or digit kept on either side: punctuation or a
+    // space left over is no neighbour to take one from.
+    let letter = |c: &char| c.is_alphanumeric();
+    // The nearer side wins, the left one on a tie.
+    let left = old[..head].iter().rposition(letter);
+    let right = old[m - tail..].iter().position(letter).map(|k| m - tail + k);
+    let neighbour = match (left, right) {
+        (Some(l), Some(r)) => Some(if r - (m - tail) < head - 1 - l { r } else { l }),
+        _ => left.or(right),
+    };
+    let mut typed = neighbour.and_then(|k| marks.get(k)).map(|p| (*p).clone()).unwrap_or_default();
+    // Characters of the replaced words that are still there: half or more makes it a correction.
+    let replaced = head..m - tail;
+    let (start, end) = (same_start - head, same_end.min(m.min(n) - same_start).saturating_sub(tail));
+    let survive = start + end;
+    // The same letters with other spacing, capitals or punctuation are a correction too.
+    let same = old.get(replaced.clone()).map(letters).is_some_and(|l| !l.is_empty() && Some(l) == text.get(head..n - tail).map(letters));
+    let corrected = survive * 2 >= replaced.len() || same;
+    let inherit = |get: &dyn Fn(&RunProps) -> &Option<Hyperlink>| {
+        let (b, a) = (before.and_then(|p| get(p).as_ref()), after.and_then(|p| get(p).as_ref()));
+        let Some(first) = marks.get(replaced.clone()).and_then(|r| r.first()) else {
+            // Words typed between two others: only inside one and the same action.
+            return b.filter(|b| Some(*b) == a).cloned();
+        };
+        let had = get(first).as_ref()?;
+        let inside = marks.get(replaced.clone()).is_some_and(|r| r.iter().all(|p| get(p).as_ref() == Some(had)));
+        (inside && (corrected || b == Some(had) || a == Some(had))).then(|| had.clone())
+    };
+    typed.link = inherit(&|p| &p.link);
+    typed.hover = inherit(&|p| &p.hover);
+    let mut out: Vec<RunProps> = marks.iter().take(head).map(|p| (*p).clone()).collect();
+    out.resize(n - tail, typed);
+    if corrected && !replaced.is_empty() {
+        let (from, to) = corrected_words(&old[replaced], &text[head..n - tail]);
+        // A side where the same action goes on has no added words to leave out.
+        let goes_on = |side: Option<&RunProps>, p: &RunProps| (side.is_some_and(|s| s.link == p.link), side.is_some_and(|s| s.hover == p.hover));
+        for (i, p) in out.iter_mut().skip(head).enumerate() {
+            let (before, after) = (goes_on(before, p), goes_on(after, p));
+            if (i < from && !before.0) || (i >= to && !after.0) {
+                p.link = None;
+            }
+            if (i < from && !before.1) || (i >= to && !after.1) {
+                p.hover = None;
+            }
+        }
+    }
+    out.extend(marks.iter().skip(m - tail).map(|p| (*p).clone()));
+    out
+}
+
+/// The layout's one run split where the marks change, each part keeping the layout's size and
+/// colour.
+fn marked_runs(layout: &Run, runs: &Runs) -> Vec<Run> {
+    let chars: Vec<char> = layout.text.chars().collect();
+    let mut parts: Vec<(String, RunProps)> = vec![];
+    for (c, m) in chars.iter().zip(char_marks(runs, &chars)) {
+        match parts.last_mut() {
+            Some((text, last)) if *last == m => text.push(*c),
+            _ => parts.push((c.to_string(), m)),
+        }
+    }
+    parts
+        .into_iter()
+        .map(|(text, m)| {
+            let mut r = layout.clone();
+            r.text = text;
+            r.props.link = m.link.or(r.props.link);
+            r.props.hover = m.hover.or(r.props.hover);
+            r.props.lang = m.lang.or(r.props.lang);
+            r.props.alt_lang = m.alt_lang.or(r.props.alt_lang);
+            r.props.no_proof = m.no_proof.or(r.props.no_proof);
+            r
+        })
+        .collect()
+}
+
+/// Put the nodes' marks back on the regenerated `shapes` of `d`.
+pub(super) fn restore(d: &Diagram, shapes: &mut [Shape], marks: &[NodeMarks]) {
+    for (s, p, n, title) in slots(d, shapes) {
+        let Some(node) = marks.get(n) else { continue };
+        let runs = if title { &node.title } else { &node.text };
+        let Some(para) = shapes.get_mut(s).and_then(|sh| sh.text.as_mut()).and_then(|b| b.paragraphs.get_mut(p)) else { continue };
+        let [run] = para.runs.as_slice() else { continue };
+        if run.kind == RunKind::Text && !run.text.is_empty() && !runs.is_empty() {
+            para.runs = marked_runs(run, runs);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn link() -> RunProps {
+        let link = serde_json::from_value(serde_json::json!({"action": {"kind": "url", "url": "https://example.com"}})).ok();
+        assert!(link.is_some());
+        RunProps { link, ..RunProps::default() }
+    }
+
+    fn lang(l: &str, p: RunProps) -> RunProps {
+        RunProps { lang: Some(l.into()), ..p }
+    }
+
+    /// The linked parts and the parts with a language of `new`, after typing it over `runs`.
+    fn typed(runs: &[(&str, RunProps)], new: &str) -> (String, String) {
+        let runs: Runs = runs.iter().map(|(t, p)| (t.to_string(), p.clone())).collect();
+        let chars: Vec<char> = new.chars().collect();
+        let marks = char_marks(&runs, &chars);
+        let pick = |has: &dyn Fn(&RunProps) -> bool| chars.iter().zip(&marks).map(|(c, m)| if has(m) { *c } else { '.' }).collect();
+        (pick(&|m| m.link.is_some()), pick(&|m| m.lang.is_some()))
+    }
+
+    #[test]
+    fn a_correction_inside_a_link_stays_linked() {
+        let plain = RunProps::default;
+        let runs = [("Read ", plain()), ("the guide", link()), (" now", plain())];
+        assert_eq!(typed(&runs, "Read the guiXde now").0, ".....the guiXde....");
+        assert_eq!(typed(&runs, "Read the guides now").0, ".....the guides....");
+        assert_eq!(typed(&[("Home", link())], "Hoome").0, "Hoome");
+        // Another language on one side does not end the link.
+        let runs = [("Read ", link()), ("guide", lang("en-GB", link()))];
+        assert_eq!(typed(&runs, "Read new guide").0, "Read new guide");
+    }
+
+    #[test]
+    fn a_corrected_link_covers_the_corrected_words_only() {
+        // The linked text, what is typed over it and the part of that which stays linked.
+        let cases = [
+            ("Home", "Hoome", "Hoome"),
+            ("Home", "Homework page", "Homework....."),
+            ("Home", "New Hoome", "....Hoome"),
+            ("Home", "Hoome theme", "Hoome......"),
+            ("Home", "Hot Hoome", "....Hoome"),
+            ("Home Pag", "Homes Pages", "Homes Pages"),
+            ("Homepage", "Home page", "Home page"),
+            ("Homepage", "Home pages", "Home pages"),
+            ("Homepag", "Home page", "Home page"),
+            ("cant", "can not", "can not"),
+            ("Alot", "A lot", "A lot"),
+            ("alot", "A lot", "A lot"),
+            ("alot", "A lot.", "A lot."),
+            ("infact", "In fact", "In fact"),
+            ("infact", "In fact,", "In fact,"),
+            ("abit", "a bit", "a bit"),
+            ("Ina", "In a", "In a"),
+            ("A lot", "Alot", "Alot"),
+        ];
+        for (old, new, linked) in cases {
+            assert_eq!(typed(&[(old, link())], new).0, linked, "{old} -> {new}");
+        }
+        let runs = [("Read my ", link()), ("Home", link()), (" now", RunProps::default())];
+        assert_eq!(typed(&runs, "Read my Homework page now").0, "Read my Homework.........");
+    }
+
+    #[test]
+    fn a_corrected_hover_action_leaves_added_words_out() {
+        let hover = RunProps { hover: link().link, ..RunProps::default() };
+        let chars: Vec<char> = "Hoome theme".chars().collect();
+        let marks = char_marks(&vec![("Home".into(), hover)], &chars);
+        assert_eq!(marks.iter().map(|m| m.hover.is_some()).collect::<Vec<_>>(), [[true; 5].as_slice(), &[false; 6]].concat());
+    }
+
+    #[test]
+    fn replacing_unlinked_text_between_links_takes_no_link() {
+        let runs = [("A ", link()), ("old", RunProps::default()), (" B", link())];
+        assert_eq!(typed(&runs, "A new B").0, "A ... B");
+    }
+
+    #[test]
+    fn punctuation_alone_passes_no_language_on() {
+        assert_eq!(typed(&[("Home.", lang("en-GB", RunProps::default()))], "Shape.").1, ".....\u{2e}");
+    }
+
+    #[test]
+    fn replaced_words_take_the_language_across_an_unmarked_space() {
+        let gb = || lang("en-GB", RunProps::default());
+        let runs = [("Hello", gb()), (" ", RunProps::default()), ("world", gb())];
+        assert_eq!(typed(&runs, "Hi world").1, "Hi.world");
+        assert_eq!(typed(&runs, "Hello there").1, "Hello.there");
+    }
+
+    #[test]
+    fn replaced_words_take_the_language_of_the_nearer_letter() {
+        let (gb, fr) = (|| lang("en-GB", RunProps::default()), || lang("fr-FR", RunProps::default()));
+        let spoken = |gap: &str, new: &str| {
+            let runs: Runs = vec![("A".into(), gb()), (gap.into(), RunProps::default()), ("B".into(), fr())];
+            let chars: Vec<char> = new.chars().collect();
+            let at = chars.iter().position(|c| *c == 'n').unwrap_or_default();
+            char_marks(&runs, &chars).get(at).and_then(|p| p.lang.clone())
+        };
+        assert_eq!(spoken("   old ", "A   new B"), fr().lang);
+        assert_eq!(spoken(" old   ", "A new   B"), gb().lang);
+        // A tie goes to the left.
+        assert_eq!(spoken(" old ", "A new B"), gb().lang);
+    }
+
+    #[test]
+    fn scripts_without_spaces_keep_marks_on_their_unchanged_characters() {
+        let runs = [("สวัสดีครับ", lang("th-TH", link()))];
+        let (linked, spoken) = typed(&runs, "สวัสดีครับผม");
+        assert!(linked.starts_with("สวัสดีครับ"), "{linked}");
+        assert_eq!(spoken, "สวัสดีครับผม");
+    }
+
+    #[test]
+    fn a_renamed_node_leaves_its_equal_sibling_its_marks() {
+        let node = |t: &str| DiagramNode { text: t.into(), level: 0, picture: None, assistant: false, title: String::new() };
+        let marked = NodeMarks { text: vec![("Test".into(), link())], title: vec![] };
+        let out = realign(&[node("Test"), node("Test")], &[node("Tests"), node("Test")], vec![marked, NodeMarks::default()]);
+        assert_eq!(out.iter().map(|m| !m.text.is_empty()).collect::<Vec<_>>(), [true, false]);
+    }
+
+    #[test]
+    fn equal_texts_keep_their_order_when_other_nodes_come_and_go() {
+        let node = |t: &str| DiagramNode { text: t.into(), level: 0, picture: None, assistant: false, title: String::new() };
+        let marked = || NodeMarks { text: vec![("A".into(), link())], title: vec![] };
+        let linked = |m: Vec<NodeMarks>| m.iter().map(|m| !m.text.is_empty()).collect::<Vec<_>>();
+        let out = realign(&[node("B"), node("A"), node("A")], &[node("A"), node("A")], vec![NodeMarks::default(), marked()]);
+        assert_eq!(linked(out), [true, false]);
+        let out = realign(&[node("A"), node("A")], &[node("X"), node("A"), node("A")], vec![marked()]);
+        assert_eq!(linked(out), [false, true, false]);
+    }
+}
