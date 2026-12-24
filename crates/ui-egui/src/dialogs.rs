@@ -41,6 +41,7 @@ pub(crate) mod save_failure;
 mod size_position;
 mod slide_size;
 mod spelling;
+pub(crate) mod subtitles;
 mod symbol;
 mod tabs;
 mod theme_colors;
@@ -90,6 +91,8 @@ pub(crate) struct DialogState {
     pub spelling: Option<spelling::SpellingRun>,
     /// Photo Album's outstanding file picker ticket.
     pub album_pick: Option<craft::host::PickId>,
+    /// Model-file picker ticket for Subtitle Settings.
+    pub model_pick: Option<craft::host::PickId>,
     /// The current match and continuation position for Find.
     pub find: find::FindProgress,
     /// The document closing transaction.
@@ -240,6 +243,15 @@ pub(crate) fn open_now(app: &mut SlideApp, ctx: &Context, host: &mut DialogHost,
         "about" => about::open(app, ctx, host, params),
         "preferences" => preferences::open(app, ctx, host, params),
         "autocorrect" => preferences::open_autocorrect(app, ctx, host, params),
+        "subtitles" => {
+            // Reopening an already-open window must keep the baseline it opened with; otherwise
+            // Cancel would restore settings the user changed while it was open.
+            if !app.subtitles.dialog_open {
+                app.subtitles.dialog_baseline = Some(subtitles::open(app));
+            }
+            app.subtitles.dialog_open = true;
+            Ok(None)
+        }
         _ => Err(format!("no dialog {id}")),
     }
 }
@@ -332,6 +344,22 @@ pub(crate) fn control(app: &mut SlideApp, ctx: &Context, method: &str, params: &
     if !matches!(method, "ui.dialog.open" | "ui.dialog.close" | "ui.dialog.set" | "ui.dialog.confirm" | "ui.dialog.cancel") {
         return None;
     }
+    if app.subtitles.dialog_open && matches!(method, "ui.dialog.close" | "ui.dialog.cancel") {
+        let named = params.get("dialog").and_then(Value::as_str);
+        let no_host_dialog = params.get("dialog").is_none() && WindowDialogs::of(ctx, &WindowKey::main()).with(|host| host.stack().top().is_none());
+        if named == Some("subtitles") || no_host_dialog {
+            // A dialog restore runs outside the command dispatcher; keep the request's grant so a
+            // later provider restart does not inherit desktop authority.
+            // Only Cancel restores provider settings; Close must leave a pending grant alone.
+            if method == "ui.dialog.cancel" {
+                let roots = deckcraft_engine::file_access::current();
+                let show = app.subtitles.show_instance;
+                app.subtitles.remember_start_grant_for(roots, show);
+            }
+            subtitles::close(app, method == "ui.dialog.cancel");
+            return Some(Ok(Value::Null));
+        }
+    }
     WindowDialogs::of(ctx, &WindowKey::main()).with(|host| match method {
         "ui.dialog.open" => Some((|| {
             let params = Params(params).only(None, &["id", "params", "fields"])?;
@@ -342,6 +370,9 @@ pub(crate) fn control(app: &mut SlideApp, ctx: &Context, method: &str, params: &
                 Some(_) => return Err("fields must be an object".into()),
                 None => Vec::new(),
             };
+            if id == "subtitles" && !fields.is_empty() {
+                return Err("subtitles takes no fields".into());
+            }
             let opener = protocol_fields::opener(id, params.get("params").unwrap_or(&Value::Null), &mut fields);
             let opened = open_now(app, ctx, host, id, &opener)?;
             if let Some(opened) = opened {
@@ -423,4 +454,9 @@ pub(crate) fn top_dialog(ctx: &Context) -> Option<DialogId> {
 #[cfg(test)]
 pub(crate) fn open_keys(ctx: &Context) -> Vec<String> {
     WindowDialogs::of(ctx, &WindowKey::main()).with(|host| host.open_dialogs().into_iter().filter_map(|dialog| dialog.key).collect())
+}
+
+/// Draws the Subtitle Settings window opened by `app.dialog` with id `subtitles`.
+pub(crate) fn show_subtitles(app: &mut SlideApp, ui: &mut egui::Ui) {
+    subtitles::show(app, ui);
 }

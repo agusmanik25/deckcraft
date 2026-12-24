@@ -100,11 +100,35 @@ pub fn handle(app: &mut SlideApp, ctx: &egui::Context, req: &ControlRequest) -> 
         "engine.execute" | "ui.menu.invoke" | "command" => {
             let Some(id) = s("command").or(s("id")) else { return err("missing `command`") };
             let params = p.get("params").cloned().filter(|v| !v.is_null()).unwrap_or(json!({}));
-            wrap(app.run(id, params))
+            let roots = deckcraft_engine::file_access::current();
+            let before_prefs = app.session.prefs.subtitles.clone();
+            let before_show = app.show.as_ref().map(|show| show.instance);
+            let result = app.run(id, params);
+            if result.is_ok() && matches!(id, "show.subtitles" | "show.start" | "show.fromStart" | "view.reading") {
+                let after_show = app.show.as_ref().map(|show| show.instance);
+                let changed = match id {
+                    "show.subtitles" => !app.session.prefs.subtitles.provider_equivalent(&before_prefs),
+                    _ => after_show != before_show,
+                };
+                if changed {
+                    app.subtitles.remember_start_grant_for(roots, after_show);
+                }
+            }
+            wrap(result)
         }
         "engine.commands" => ok(all_commands(app)),
         "document.inspect" => wrap(app.run("document.inspect", json!({}))),
-        "ui.inspect" => ok(inspect(app, ctx)),
+        "ui.inspect" => {
+            let mut view = inspect(app, ctx);
+            // App status can carry a host model path from a failed startup; a confined caller
+            // gets the view without that diagnostic.
+            if deckcraft_engine::file_access::current().is_some()
+                && let Some(object) = view.as_object_mut()
+            {
+                object.insert("status".into(), Value::Null);
+            }
+            ok(view)
+        }
         "ui.pointer" => {
             let Some(events) = p.get("events").and_then(Value::as_array) else { return err("missing `events`") };
             let base = p.get("mods").map(mods_from).unwrap_or_default();
@@ -250,7 +274,20 @@ pub fn handle(app: &mut SlideApp, ctx: &egui::Context, req: &ControlRequest) -> 
             }
             ok(Value::Null)
         }
-        "show.start" => wrap(start_show(app, ctx, p)),
+        "show.start" => {
+            // The show start can begin model reconciliation in a later pass; keep its authority
+            // only when the dispatch actually started a show.
+            let before = app.show.as_ref().map(|show| show.instance);
+            let roots = deckcraft_engine::file_access::current();
+            let result = start_show(app, ctx, p);
+            if result.is_ok()
+                && let Some(show) = app.show.as_ref().map(|show| show.instance)
+                && Some(show) != before
+            {
+                app.subtitles.remember_start_grant_for(roots, Some(show));
+            }
+            wrap(result)
+        }
         "show.end" => {
             if app.show.is_some() {
                 host.inject_key(egui::ViewportId::ROOT, craft::keymap::Key::Escape, craft::keymap::Mods::default(), false);
