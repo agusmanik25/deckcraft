@@ -1,6 +1,6 @@
 use std::cell::RefCell;
 
-use craft::behavior::{ColumnKey, ColumnWidth, DisplayOrder, ItemSource, Mixed, Selection, SelectionChange};
+use craft::behavior::{ColumnKey, ColumnWidth, DisplayOrder, ItemSource, Mixed, Selection, SelectionModel as _};
 use craft::ui::buttons::Button;
 use craft::ui::contract::{Bind, CollectionEvent, Props as _, SelectMode, Show as _, ShowCollection as _, ShowContainer as _};
 use craft::ui::display::{Divider, Icon as DisplayIcon, Shade, Text};
@@ -9,7 +9,7 @@ use craft::ui::menu::{Menu, MenuItem};
 use craft::ui::primitives::IconSpec;
 use craft::ui::runtime::env::{Env, Label};
 use craft::ui::value_drag::{RangeSlider, RangeSliderForm};
-use deckcraft_model::{AnimClass, AnimStart};
+use deckcraft_model::{AnimClass, AnimStart, Animation, ShapeId};
 use egui::Ui;
 use serde_json::json;
 
@@ -21,10 +21,43 @@ const NAME: ColumnKey = ColumnKey::new("name");
 const TIMING: ColumnKey = ColumnKey::new("timing");
 const REPEAT: ColumnKey = ColumnKey::new("repeat");
 
-/// The effect picked for Play From, scoped to its document and slide.
+/// The rows selected in the pane.
 #[derive(Default)]
 pub struct AnimPaneState {
-    picked: Option<(u64, usize, usize)>,
+    picked: Option<Picked>,
+}
+
+/// A selection made in the pane. It stands while the document, the slide, the set of effects and
+/// the slide's object selection are what they were; otherwise the pane follows the objects. It
+/// goes with its effects when they are reordered.
+struct Picked {
+    doc: u64,
+    slide: usize,
+    /// The effects as last seen, so that a reorder shows even between two of the same kind.
+    anims: Vec<Animation>,
+    shapes: Vec<ShapeId>,
+    rows: Selection<usize>,
+}
+
+/// Where each effect of `old` is in `new`, if `new` is `old` reordered or unchanged. Equal effects
+/// keep their order among themselves.
+fn reordered(old: &[Animation], new: &[Animation]) -> Option<Vec<usize>> {
+    if old.len() != new.len() {
+        return None;
+    }
+    old.iter()
+        .enumerate()
+        .map(|(i, a)| {
+            let earlier = old.iter().take(i).filter(|b| *b == a).count();
+            new.iter().enumerate().filter(|(_, b)| *b == a).nth(earlier).map(|(k, _)| k)
+        })
+        .collect()
+}
+
+/// Whether `new` has the same kinds of effect on the same shapes as `old`, row by row. Timing and
+/// options may differ.
+fn same_rows(old: &[Animation], new: &[Animation]) -> bool {
+    old.len() == new.len() && old.iter().zip(new).all(|(a, b)| (a.shape, a.class, &a.effect) == (b.shape, b.class, &b.effect))
 }
 
 struct Rows {
@@ -49,8 +82,40 @@ impl DisplayOrder<usize> for Rows {
 
 impl ItemSource<usize> for Rows {}
 
+/// Brings the pick up to date with the document: moved rows are followed (Move, Undo, Redo, from
+/// anywhere), and a pick that no longer matches is dropped. It also runs every frame while the pane
+/// is hidden: once outdated a pick is gone, and going back to the same object selection must not
+/// revive it.
+pub(crate) fn drop_stale_pick(app: &mut SlideApp) {
+    let Some(p) = &mut app.anim_pane.picked else { return };
+    let anims = app
+        .session
+        .active()
+        .filter(|st| st.uid == p.doc && st.selection.slide == p.slide && st.selection.shapes == p.shapes)
+        .and_then(|st| st.current_slide())
+        .map(|s| &s.animations);
+    match anims {
+        Some(anims) if *anims == p.anims => {}
+        Some(anims) => {
+            if let Some(to) = reordered(&p.anims, anims) {
+                let row = |i: usize| to.get(i).copied();
+                p.rows.items = p.rows.items.iter().filter_map(|&i| row(i)).collect();
+                p.rows.items.sort_unstable();
+                p.rows.lead = p.rows.lead.and_then(row);
+                p.rows.anchor = p.rows.anchor.and_then(row);
+            } else if !same_rows(&p.anims, anims) {
+                app.anim_pane.picked = None;
+                return;
+            }
+            p.anims.clone_from(anims);
+        }
+        None => app.anim_pane.picked = None,
+    }
+}
+
 /// Render the animation pane and route its controls through registered commands.
 pub(super) fn animation(app: &mut SlideApp, ui: &mut Ui) {
+    drop_stale_pick(app);
     let Some(st) = app.session.active() else { return };
     let Some(slide) = st.current_slide() else { return };
     let uid = st.uid;
@@ -58,15 +123,20 @@ pub(super) fn animation(app: &mut SlideApp, ui: &mut Ui) {
     let anims = slide.animations.clone();
     let tl = deckcraft_anim::Timeline::new(slide, st.doc.slide_size.width, st.doc.slide_size.height);
     let bars = animtimeline::bars(anims.len(), &tl.effects());
-    let selected: Vec<usize> = anims.iter().enumerate().filter(|(_, a)| st.selection.shapes.contains(&a.shape)).map(|(i, _)| i).collect();
-    // Triggered effects have no position on the click sequence.
-    let eligible = |i| selected.contains(&i) && tl.start_of(i).is_some();
-    let from = app
-        .anim_pane
-        .picked
-        .filter(|&(doc, slide, i)| doc == uid && slide == slide_index && eligible(i))
-        .map(|(_, _, i)| i)
-        .or_else(|| (0..anims.len()).find(|&i| eligible(i)));
+    let rows = app.anim_pane.picked.as_ref().map(|p| p.rows.clone()).unwrap_or_else(|| {
+        let items: Vec<usize> = anims.iter().enumerate().filter(|(_, a)| st.selection.shapes.contains(&a.shape)).map(|(i, _)| i).collect();
+        let anchor = items.first().copied();
+        Selection::new(items, None, anchor)
+    });
+    let selected = rows.items.clone();
+    // Triggered effects have no position on the click sequence. From the clicked row, else the first
+    // selected one, else the first effect of a selected object.
+    let on_sequence = |i: &usize| tl.start_of(*i).is_some();
+    let from = rows
+        .lead
+        .filter(|i| selected.contains(i) && on_sequence(i))
+        .or_else(|| (0..anims.len()).find(|i| selected.contains(i) && on_sequence(i)))
+        .or_else(|| (0..anims.len()).find(|i| on_sequence(i) && st.selection.shapes.contains(&anims[*i].shape)));
     let names = anims
         .iter()
         .map(|a| {
@@ -123,8 +193,9 @@ pub(super) fn animation(app: &mut SlideApp, ui: &mut Ui) {
     let commits = RefCell::new(Vec::new());
     let out = List::<usize>::new("Animations")
         .id_salt(("animations", uid, slide_index))
-        .select(SelectMode::Single)
-        .selection(Bind::given(Selection::new(selected.clone(), None, None)))
+        .select(SelectMode::Multi)
+        .deletable(true)
+        .selection(Bind::given(rows.clone()))
         .current(from)
         .header(false)
         .natural_height(true)
@@ -180,26 +251,30 @@ pub(super) fn animation(app: &mut SlideApp, ui: &mut Ui) {
             None => {}
         }
     }
+    let mut next = rows.clone();
+    let (mut changed, mut delete) = (false, false);
     for event in out.events {
-        let pick = match event {
-            CollectionEvent::Selection { change, .. } => match change {
-                SelectionChange::Set(keys) => Some(keys.last().copied()),
-                SelectionChange::Toggle(key) => Some((!selected.contains(&key)).then_some(key)),
-                SelectionChange::Clear => Some(None),
-                _ => None,
-            },
-            CollectionEvent::Picked { key, .. } | CollectionEvent::Activate(key) => Some(Some(key)),
-            _ => None,
-        };
-        if let Some(pick) = pick {
-            if let Some(i) = pick.filter(|&i| i < anims.len()) {
-                app.anim_pane.picked = Some((uid, slide_index, i));
-                run(app, "edit.select", json!({"ids": [anims[i].shape.0]}));
-            } else {
-                app.anim_pane.picked = None;
-                run(app, "edit.deselect", json!({}));
+        match event {
+            CollectionEvent::Selection { change, .. } => {
+                next.apply(change);
+                changed = true;
             }
+            // A press on the only selected row changes nothing but still names it.
+            CollectionEvent::Picked { key, .. } | CollectionEvent::Activate(key) if next.contains(&key) => {
+                next.lead = Some(key);
+                changed = true;
+            }
+            CollectionEvent::Delete(_) => delete = true,
+            _ => {}
         }
+    }
+    if changed {
+        next.items.retain(|&i| i < anims.len());
+        pick(app, uid, slide_index, &anims, next.clone());
+    }
+    // The selected rows, not the list's cursor: Ctrl+click may have left the cursor on a dropped row.
+    if delete {
+        remove(app, &next.items);
     }
     if let Some(request) = out.menu.filter(|request| request.key < anims.len()) {
         let i = request.key;
@@ -211,16 +286,56 @@ pub(super) fn animation(app: &mut SlideApp, ui: &mut Ui) {
                 }
             }
             Divider::horizontal().show(ui);
-            for (label, command, params) in [
-                ("Move Up", "animation.move", json!({"index": i, "to": i.saturating_sub(1)})),
-                ("Move Down", "animation.move", json!({"index": i, "to": i + 1})),
-                ("Remove", "animation.remove", json!({"index": i})),
-            ] {
+            for (label, to) in [("Move Up", i.saturating_sub(1)), ("Move Down", i + 1)] {
                 if MenuItem::new(tl!(label)).show(ui).ran {
-                    app.anim_pane.picked = None;
-                    run(app, command, params);
+                    move_row(app, uid, slide_index, i, to);
                 }
+            }
+            if MenuItem::new(tl!("Remove")).show(ui).ran {
+                remove(app, if selected.contains(&i) { &selected } else { std::slice::from_ref(&i) });
             }
         });
     }
+}
+
+/// Keeps the pane's rows and selects their objects on the slide.
+fn pick(app: &mut SlideApp, doc: u64, slide: usize, anims: &[Animation], rows: Selection<usize>) {
+    let mut ids: Vec<u32> = Vec::new();
+    for a in rows.items.iter().filter_map(|&i| anims.get(i)) {
+        if !ids.contains(&a.shape.0) {
+            ids.push(a.shape.0);
+        }
+    }
+    if ids.is_empty() {
+        // Disarms the painters, or the next click on a shape would still paint it.
+        run(app, "edit.deselect", json!({}));
+    }
+    // Also with no ids: `edit.deselect` keeps the shape of an open text edit selected.
+    run(app, "edit.select", json!({"ids": ids}));
+    let Some(st) = app.session.active() else { return };
+    let shapes = st.selection.shapes.clone();
+    app.anim_pane.picked = Some(Picked { doc, slide, anims: anims.to_vec(), shapes, rows });
+}
+
+/// Moves the effect in row `from` to row `to` and leaves it, alone, picked.
+fn move_row(app: &mut SlideApp, doc: u64, slide: usize, from: usize, to: usize) {
+    app.anim_pane.picked = None;
+    run(app, "animation.move", json!({"index": from, "to": to}));
+    let Some(anims) = app.session.active().and_then(|st| st.current_slide()).map(|s| s.animations.clone()) else { return };
+    // The command puts a row moved past the end last.
+    let to = to.min(anims.len().saturating_sub(1));
+    pick(app, doc, slide, &anims, Selection::new(vec![to], Some(to), Some(to)));
+}
+
+/// Removes the effects in `rows` as one undo step.
+fn remove(app: &mut SlideApp, rows: &[usize]) {
+    if rows.is_empty() {
+        return;
+    }
+    app.anim_pane.picked = None;
+    run(app, "animation.remove", json!({"indices": rows}));
+    // A selected object stands for all its effects, so a second Delete would take ones never picked
+    // (or, with the list gone, the object itself).
+    // Not `edit.deselect`: during a text edit that selects the edited shape instead.
+    run(app, "edit.select", json!({"ids": []}));
 }
